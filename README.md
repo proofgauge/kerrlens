@@ -79,6 +79,28 @@ Start outside the photon sphere with a reachable impact parameter. Rays near the
 
 The single-ray test targets Schwarzschild spacetime. The image presets use an approximate spin coupling, effective shadow and artistic emission models. The binary scene superposes two deflectors. These images are educational illustrations.
 
+## Check convergence of a rendered view
+
+```bash
+kerrlens render --preset einstein-ring --distance 40 --width 96 --height 54 --no-hud --out ring.png
+python -m pytest -W error tests/test_ray_budget.py
+```
+
+The renderer launches one ray per pixel center. It reports the step budget
+and the number of unresolved rays. The example resolves all 5,184 rays
+with the automatic budget of 430 steps. Reducing it to `--max-steps 210`
+leaves 5,116 open paths. An unfinished ray keeps accumulated disk light
+but receives no sky contribution. Increase the budget before interpreting
+dark pixels. The automatic budget accounts for distance to the escape
+sphere, allows 128 extra adaptive steps and caps work at 512 steps per ray.
+Use `--max-steps` to override it.
+
+The Python and Studio statistics separate captured, escaped, opaque and
+unresolved pixels. Their counts sum to the image area. The spin-zero
+regression checks the capture boundary against the conserved impact
+parameter and compares every pixel with an 800-step render. The spin and
+binary scenes remain educational approximations.
+
 ## Architecture
 
 ```text

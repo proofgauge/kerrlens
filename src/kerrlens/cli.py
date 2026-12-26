@@ -47,6 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--inclination", type=float, default=None)
     p_render.add_argument("--distance", type=float, default=None, help="Camera distance in r_s.")
     p_render.add_argument("--temp", type=float, default=None, help="Peak Novikov-Thorne disk temp (K).")
+    p_render.add_argument("--max-steps", type=int, help="Per-ray integration budget")
     p_render.add_argument("--no-doppler", action="store_true", help="Disable relativistic g^4 Doppler beaming.")
     p_render.add_argument("--no-hud", action="store_true", help="Omit telemetry HUD overlay.")
 
@@ -77,6 +78,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    try:
+        return _execute(args, parser)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+def _execute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "ray":
         try:
             captured, r_min, bend, phis, _ = integrate_binet_geodesic(
@@ -101,12 +109,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "metrics":
         cfg = get_preset(args.preset).config
         if args.spin is not None:
-            cfg = replace(cfg, spin=max(0.0, min(0.998, args.spin)))
+            cfg = replace(cfg, spin=args.spin)
         if args.inclination is not None:
             cfg = replace(cfg, inclination_deg=args.inclination)
         m = compute_metrics(cfg)
         if args.json:
-            print(json.dumps(asdict(m), indent=2))
+            print(json.dumps(asdict(m), indent=2, allow_nan=False))
         else:
             print(f"Preset:                {cfg.name}")
             print(f"Kerr spin a*:          {m.spin:.4f}")
@@ -123,13 +131,15 @@ def main(argv: list[str] | None = None) -> int:
         spec = get_preset(args.preset)
         cfg = spec.config
         if args.spin is not None:
-            cfg = replace(cfg, spin=max(0.0, min(0.998, args.spin)))
+            cfg = replace(cfg, spin=args.spin)
         if args.inclination is not None:
             cfg = replace(cfg, inclination_deg=args.inclination)
         if args.distance is not None:
             cfg = replace(cfg, distance_rs=args.distance)
         if args.temp is not None:
             cfg = replace(cfg, disk_temp_k=args.temp)
+        if args.max_steps is not None:
+            cfg = replace(cfg, max_steps=args.max_steps)
         if args.no_doppler:
             cfg = replace(cfg, doppler_beaming=False)
 
@@ -140,7 +150,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Saved {out} ({args.width}x{args.height})  "
             f"shadow={stats['shadow_fraction'] * 100:.1f}%  "
-            f"doppler={stats['doppler_asymmetry']:.2f}x"
+            f"doppler={stats['doppler_asymmetry']:.2f}x  "
+            f"unresolved={stats['unresolved_pixels']}/{args.width * args.height}  "
+            f"budget={stats['step_budget']}"
         )
         return 0
 

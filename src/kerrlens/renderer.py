@@ -216,7 +216,6 @@ def render_demo_gif(
             azimuth_deg=az,
             distance_rs=dist,
             disk_phase=phase,
-            max_steps=185,
         )
         img, _ = render_frame(
             frame_cfg,

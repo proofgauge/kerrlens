@@ -185,7 +185,8 @@ async function doRender() {
     "<b>Shadow Radius r_sh</b>: " + m.r_shadow.toFixed(3) + " M<br/>" +
     "<b>Shadow Shift Delta_x</b>: " + m.shadow_shift_m.toFixed(3) + " M<br/>" +
     "<b>Doppler Asymmetry</b>: " + s.doppler_asymmetry.toFixed(2) + "x<br/>" +
-    "<b>Photon Ring Pixels</b>: " + Math.round(s.photon_ring_pixels);
+    "<b>Photon Ring Pixels</b>: " + Math.round(s.photon_ring_pixels) + "<br/>" +
+    "<b>Unresolved rays</b> " + s.unresolved_pixels;
   statusEl.textContent = "Rendered in " + Math.round(performance.now() - t0) + " ms";
 }
 
@@ -242,13 +243,19 @@ def render_api_response(params: dict[str, list[str]]) -> dict[str, Any]:
     cfg = spec.config
 
     if "spin" in params:
-        cfg = replace(cfg, spin=max(0.0, min(0.998, float(params["spin"][0]))))
+        cfg = replace(cfg, spin=float(params["spin"][0]))
     if "inclination" in params:
-        cfg = replace(cfg, inclination_deg=max(1.0, min(179.0, float(params["inclination"][0]))))
+        cfg = replace(cfg, inclination_deg=float(params["inclination"][0]))
     if "distance" in params:
-        cfg = replace(cfg, distance_rs=max(6.0, min(40.0, float(params["distance"][0]))))
+        distance = float(params["distance"][0])
+        if not 6 <= distance <= 40:
+            raise ValueError("studio distance must be in [6, 40]")
+        cfg = replace(cfg, distance_rs=distance)
     if "temp" in params:
-        cfg = replace(cfg, disk_temp_k=max(1500.0, min(25000.0, float(params["temp"][0]))))
+        temp = float(params["temp"][0])
+        if not 1500 <= temp <= 25000:
+            raise ValueError("studio temperature must be in [1500, 25000] K")
+        cfg = replace(cfg, disk_temp_k=temp)
     if "doppler" in params:
         cfg = replace(cfg, doppler_beaming=params["doppler"][0] not in ("0", "false", "False"))
 
@@ -306,7 +313,7 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
             if parsed.path == "/api/render":
                 try:
                     payload = render_api_response(parse_qs(parsed.query))
-                    body = json.dumps(payload).encode("utf-8")
+                    body = json.dumps(payload, allow_nan=False).encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                 except (KeyError, ValueError) as exc:
                     body = json.dumps({"error": str(exc)}).encode("utf-8")

@@ -42,7 +42,24 @@ class SpacetimeConfig:
     binary_separation_m: float = 0.0  # >0 enables dual-mass binary black hole lensing
     binary_mass_ratio: float = 0.55  # M2 / M1 for binary mode
     bloom_strength: float = 0.42
-    max_steps: int = 210
+    max_steps: int | None = None  # None budgets both the inbound and outbound legs
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.spin <= 0.998:
+            raise ValueError("spin must be in [0, 0.998]")
+        if not 0 <= self.inclination_deg <= 180:
+            raise ValueError("inclination must be in [0, 180] degrees")
+        if not 0 < self.fov_deg < 180:
+            raise ValueError("field of view must be between 0 and 180 degrees")
+        if not self.distance_rs > 1 or math.ulp(self.distance_rs * 2) >= 0.65:
+            raise ValueError("camera must be outside one Schwarzschild radius at finite precision")
+        if not math.isfinite(self.disk_temp_k) or self.disk_temp_k <= 0:
+            raise ValueError("disk temperature must be finite and positive")
+        if self.max_steps is not None and (
+            not isinstance(self.max_steps, int) or self.max_steps <= 0
+        ):
+            raise ValueError("max_steps must be a positive integer")
+
 
 
 @dataclass(frozen=True)
@@ -440,9 +457,11 @@ def trace_scene(
 
     Returns:
         rgb_u8: uint8 image array of shape (height, width, 3).
-        stats: runtime diagnostics (shadow_fraction, doppler_asymmetry, min_r, photon_ring_hits).
+        stats: image diagnostics and mutually exclusive termination counts.
     """
-    a_spin = max(0.0, min(0.998, float(cfg.spin)))
+    if width < 2 or height < 2:
+        raise ValueError("render width and height must each be at least 2 pixels")
+    a_spin = cfg.spin
     r_s = SCHWARZSCHILD_RADIUS
     r_plus = kerr_horizon_radius(a_spin)
     r_isco = kerr_isco_radius(a_spin)
@@ -468,7 +487,7 @@ def trace_scene(
         c2x = 0.0
 
     # Camera setup in 3D Cartesian coordinates
-    inc = math.radians(max(1.0, min(179.0, float(cfg.inclination_deg))))
+    inc = math.radians(cfg.inclination_deg)
     az = math.radians(float(cfg.azimuth_deg))
     cam_dist = float(cfg.distance_rs) * r_s
     cam_pos = np.array(
@@ -480,19 +499,16 @@ def trace_scene(
         dtype=np.float64,
     )
     cam_forward = -cam_pos / np.linalg.norm(cam_pos)
-    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    cam_right = np.cross(cam_forward, world_up)
-    if np.linalg.norm(cam_right) < 1e-6:
-        cam_right = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    else:
-        cam_right /= np.linalg.norm(cam_right)
+    # Tangent to the azimuthal circle, including the limit at either pole.
+    cam_right = np.array([-math.sin(az), math.cos(az), 0.0], dtype=np.float64)
     cam_up = np.cross(cam_right, cam_forward)
 
     # Pixel grid (image plane)
     aspect = float(width) / float(height)
     tan_half = math.tan(math.radians(float(cfg.fov_deg)) * 0.5)
-    u_lin = (np.linspace(-1.0, 1.0, width, dtype=np.float64)) * aspect * tan_half
-    v_lin = (np.linspace(1.0, -1.0, height, dtype=np.float64)) * tan_half
+    # The field of view spans the edges. Launch one ray per pixel center.
+    u_lin = ((2 * np.arange(width) + 1) / width - 1) * aspect * tan_half
+    v_lin = (1 - (2 * np.arange(height) + 1) / height) * tan_half
     uu, vv = np.meshgrid(u_lin, v_lin)
     u_flat = uu.ravel()
     v_flat = vv.ravel()
@@ -608,7 +624,12 @@ def trace_scene(
     r_eff = r_eff_all
     r_cap = r_cap_all
 
-    for _step in range(cfg.max_steps):
+    # A fixed step budget can expire before the far side of a distant view.
+    # Reserve 128 extra steps for the adaptive region near the photon sphere.
+    budget = cfg.max_steps or min(512, math.ceil((cam_dist + r_escape) / 0.65) + 128)
+    escaped_mask = np.zeros(n_pix, dtype=bool)
+    opaque_count = 0
+    for _step in range(budget):
         if idx.size == 0:
             break
 
@@ -803,18 +824,20 @@ def trace_scene(
             r_new2 = x_new * x_new + y_new * y_new + z_new * z_new
             hit_bh = r_new2 <= (r_cap * r_cap)
 
-        escaped = (r_new2 > r_escape2) | (trans[idx] < 0.015)
+        escaped = (r_new2 > r_escape2) & ~hit_bh
+        opaque = (trans[idx] < 0.015) & ~hit_bh & ~escaped
+        opaque_count += int(np.count_nonzero(opaque))
 
         if np.any(hit_bh):
             captured[idx[hit_bh]] = True
 
-        done = hit_bh | escaped
-        if np.any(escaped & ~hit_bh):
-            esc_mask = escaped & ~hit_bh
-            esc_pix = idx[esc_mask]
-            final_vx[esc_pix] = ux_new[esc_mask]
-            final_vy[esc_pix] = uy_new[esc_mask]
-            final_vz[esc_pix] = uz_new[esc_mask]
+        done = hit_bh | escaped | opaque
+        if np.any(escaped):
+            esc_pix = idx[escaped]
+            escaped_mask[esc_pix] = True
+            final_vx[esc_pix] = ux_new[escaped]
+            final_vy[esc_pix] = uy_new[escaped]
+            final_vz[esc_pix] = uz_new[escaped]
 
         keep = ~done
         if not np.all(keep):
@@ -831,14 +854,9 @@ def trace_scene(
             x, y, z = x_new, y_new, z_new
             ux, uy, uz = ux_new, uy_new, uz_new
 
-    # Any rays still active at max_steps: record asymptotic velocity
-    if idx.size > 0:
-        final_vx[idx] = ux
-        final_vy[idx] = uy
-        final_vz[idx] = uz
-
-    # Sample background celestial sphere for non-captured rays
-    bg_mask = ~captured
+    # A budget-limited direction is not an asymptotic sky coordinate.
+    # Keep any disk emission accumulated so far, with no invented background.
+    bg_mask = escaped_mask
     if np.any(bg_mask):
         bg_rgb = _sample_celestial_background(
             final_vx[bg_mask], final_vy[bg_mask], final_vz[bg_mask], cfg, cam_forward
@@ -850,7 +868,7 @@ def trace_scene(
 
     # Razor-sharp relativistic photon ring shimmer for rays skimming r_ph
     if cfg.disk_enabled and not is_binary:
-        near_ph = (~captured) & (min_r_seen < r_ph * 1.16) & (crossings >= 1)
+        near_ph = escaped_mask & (min_r_seen < r_ph * 1.16) & (crossings >= 1)
         if np.any(near_ph):
             # Narrow exponential ring right at the critical curve
             closeness = np.exp(-(((min_r_seen[near_ph] - r_ph) / (0.065 * r_ph)) ** 2))
@@ -865,10 +883,10 @@ def trace_scene(
 
     # Diagnostics before post-processing
     left_lum = float(np.mean(hdr[:, : width // 2, :]))
-    right_lum = float(np.mean(hdr[:, width // 2 :, :]))
+    right_lum = float(np.mean(hdr[:, (width + 1) // 2 :, :]))
     doppler_asym = (left_lum + 1e-9) / (right_lum + 1e-9)
     shadow_frac = float(np.mean(captured))
-    photon_ring_hits = int(np.sum((~captured) & (crossings >= 2)))
+    photon_ring_hits = int(np.sum(escaped_mask & (crossings >= 2)))
 
     if cfg.radio_mode:
         # EHT 230 GHz VLBI interferometric beam convolution + false-color
@@ -891,6 +909,11 @@ def trace_scene(
 
     rgb_u8 = np.clip(np.round(srgb * 255.0), 0, 255).astype(np.uint8)
     stats = {
+        "step_budget": budget,
+        "escaped_pixels": int(np.count_nonzero(escaped_mask)),
+        "captured_pixels": int(np.count_nonzero(captured)),
+        "opaque_pixels": opaque_count,
+        "unresolved_pixels": int(idx.size),
         "shadow_fraction": shadow_frac,
         "doppler_asymmetry": doppler_asym,
         "left_mean_lum": left_lum,
