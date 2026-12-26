@@ -417,18 +417,28 @@ def _gaussian_blur_rgb(img: np.ndarray, sigma: float) -> np.ndarray:
     kernel = np.exp(-0.5 * (x / sigma) ** 2)
     kernel /= kernel.sum()
 
-    h, w, c = img.shape
-    # Horizontal pass
-    pad_x = np.pad(img, ((0, 0), (radius, radius), (0, 0)), mode="edge")
+    h, w, _ = img.shape
+    # Keep the weighted taps in cache. Each output row reads its neighbors
+    # from the full horizontal result. Only the real image boundary is padded.
+    rows = max(1, 32_768 // w)
     tmp = np.zeros_like(img)
-    for k_idx, kv in enumerate(kernel):
-        tmp += kv * pad_x[:, k_idx : k_idx + w, :]
+    for start in range(0, h, rows):
+        band = tmp[start : start + rows]
+        source = np.pad(img[start : start + rows], ((0, 0), (radius, radius), (0, 0)), mode="edge")
+        for k, weight in enumerate(kernel):
+            band += weight * source[:, k : k + w]
 
-    # Vertical pass
-    pad_y = np.pad(tmp, ((radius, radius), (0, 0), (0, 0)), mode="edge")
     out = np.zeros_like(img)
-    for k_idx, kv in enumerate(kernel):
-        out += kv * pad_y[k_idx : k_idx + h, :, :]
+    for start in range(0, h, rows):
+        band = out[start : start + rows]
+        top = start - radius
+        bottom = start + len(band) + radius
+        source = tmp[max(0, top) : bottom]
+        if top < 0 or bottom > h:
+            border = (max(0, -top), max(0, bottom - h))
+            source = np.pad(source, (border, (0, 0), (0, 0)), mode="edge")
+        for k, weight in enumerate(kernel):
+            band += weight * source[k : k + len(band)]
     return out
 
 
@@ -448,19 +458,31 @@ def _aces_tonemap(hdr: np.ndarray) -> np.ndarray:
     return mapped ** (1.0 / 2.2)
 
 
-def trace_scene(
-    cfg: SpacetimeConfig,
-    width: int = 640,
-    height: int = 360,
-) -> tuple[np.ndarray, dict[str, float]]:
-    """Vectorized pure-NumPy RK4 general-relativistic ray-tracer.
+# Bound the RK4 working arrays independently of output resolution. The final
+# image and optical effects still need space proportional to the full canvas.
+_RAYS_PER_BATCH = 8_192
+_SINGLE_BATCH_LIMIT = 65_536
 
-    Returns:
-        rgb_u8: uint8 image array of shape (height, width, 3).
-        stats: image diagnostics and mutually exclusive termination counts.
-    """
-    if width < 2 or height < 2:
-        raise ValueError("render width and height must each be at least 2 pixels")
+
+@dataclass(frozen=True)
+class _RayBatch:
+    hdr: np.ndarray
+    captured: int
+    escaped: int
+    opaque: int
+    unresolved: int
+    photon_ring: int
+
+
+def _trace_batch(
+    cfg: SpacetimeConfig,
+    u_flat: np.ndarray,
+    v_flat: np.ndarray,
+    r_escape: float,
+    budget: int,
+) -> _RayBatch:
+    """Integrate independent rays at the supplied full-image pixel centers."""
+    n_pix = u_flat.size
     a_spin = cfg.spin
     r_s = SCHWARZSCHILD_RADIUS
     r_plus = kerr_horizon_radius(a_spin)
@@ -502,17 +524,6 @@ def trace_scene(
     # Tangent to the azimuthal circle, including the limit at either pole.
     cam_right = np.array([-math.sin(az), math.cos(az), 0.0], dtype=np.float64)
     cam_up = np.cross(cam_right, cam_forward)
-
-    # Pixel grid (image plane)
-    aspect = float(width) / float(height)
-    tan_half = math.tan(math.radians(float(cfg.fov_deg)) * 0.5)
-    # The field of view spans the edges. Launch one ray per pixel center.
-    u_lin = ((2 * np.arange(width) + 1) / width - 1) * aspect * tan_half
-    v_lin = (1 - (2 * np.arange(height) + 1) / height) * tan_half
-    uu, vv = np.meshgrid(u_lin, v_lin)
-    u_flat = uu.ravel()
-    v_flat = vv.ravel()
-    n_pix = width * height
 
     # Initial ray positions and unit velocities
     vx = cam_forward[0] + u_flat * cam_right[0] + v_flat * cam_up[0]
@@ -557,7 +568,6 @@ def trace_scene(
 
     # Active index compaction for high CPU throughput
     idx = np.arange(n_pix, dtype=np.int32)
-    r_escape = max(cam_dist * 1.45, 42.0)
     r_escape2 = r_escape * r_escape
 
     def accel_single(
@@ -624,9 +634,6 @@ def trace_scene(
     r_eff = r_eff_all
     r_cap = r_cap_all
 
-    # A fixed step budget can expire before the far side of a distant view.
-    # Reserve 128 extra steps for the adaptive region near the photon sphere.
-    budget = cfg.max_steps or min(512, math.ceil((cam_dist + r_escape) / 0.65) + 128)
     escaped_mask = np.zeros(n_pix, dtype=bool)
     opaque_count = 0
     for _step in range(budget):
@@ -878,22 +885,69 @@ def trace_scene(
             acc_g[near_ph] += ring_amp * ring_col[:, 1]
             acc_b[near_ph] += ring_amp * ring_col[:, 2]
 
-    # Reshape HDR buffer
-    hdr = np.stack([acc_r, acc_g, acc_b], axis=-1).reshape(height, width, 3)
+    return _RayBatch(
+        hdr=np.stack([acc_r, acc_g, acc_b], axis=-1),
+        captured=int(np.count_nonzero(captured)),
+        escaped=int(np.count_nonzero(escaped_mask)),
+        opaque=opaque_count,
+        unresolved=int(idx.size),
+        photon_ring=int(np.count_nonzero(escaped_mask & (crossings >= 2))),
+    )
+
+
+def trace_scene(
+    cfg: SpacetimeConfig,
+    width: int = 640,
+    height: int = 360,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Vectorized pure-NumPy RK4 general-relativistic ray-tracer.
+
+    Returns:
+        rgb_u8: uint8 image array of shape (height, width, 3).
+        stats: image diagnostics and mutually exclusive termination counts.
+    """
+    if width < 2 or height < 2:
+        raise ValueError("render width and height must each be at least 2 pixels")
+    cam_dist = float(cfg.distance_rs) * SCHWARZSCHILD_RADIUS
+    r_escape = max(cam_dist * 1.45, 42.0)
+    # A fixed step budget can expire before the far side of a distant view.
+    # Reserve 128 extra steps for the adaptive region near the photon sphere.
+    budget = cfg.max_steps or min(512, math.ceil((cam_dist + r_escape) / 0.65) + 128)
+    # Pixel grid (image plane)
+    aspect = float(width) / float(height)
+    tan_half = math.tan(math.radians(float(cfg.fov_deg)) * 0.5)
+    # The field of view spans the edges. Launch one ray per pixel center.
+    u_lin = ((2 * np.arange(width) + 1) / width - 1) * aspect * tan_half
+    v_lin = (1 - (2 * np.arange(height) + 1) / height) * tan_half
+    n_pix = width * height
+    hdr = np.empty((n_pix, 3), dtype=np.float64)
+    captured_count = escaped_count = opaque_count = unresolved_count = photon_ring_hits = 0
+    # Avoid repeatedly starting the integrator for a small preview.
+    size = n_pix if n_pix <= _SINGLE_BATCH_LIMIT else _RAYS_PER_BATCH
+    for start in range(0, n_pix, size):
+        stop = min(start + size, n_pix)
+        rows, cols = np.divmod(np.arange(start, stop), width)
+        batch = _trace_batch(cfg, u_lin[cols], v_lin[rows], r_escape, budget)
+        hdr[start:stop] = batch.hdr
+        captured_count += batch.captured
+        escaped_count += batch.escaped
+        opaque_count += batch.opaque
+        unresolved_count += batch.unresolved
+        photon_ring_hits += batch.photon_ring
+
+    # Keep the statistics, bloom and radio beam global across batch boundaries.
+    hdr = hdr.reshape(height, width, 3)
 
     # Diagnostics before post-processing
     left_lum = float(np.mean(hdr[:, : width // 2, :]))
     right_lum = float(np.mean(hdr[:, (width + 1) // 2 :, :]))
     doppler_asym = (left_lum + 1e-9) / (right_lum + 1e-9)
-    shadow_frac = float(np.mean(captured))
-    photon_ring_hits = int(np.sum(escaped_mask & (crossings >= 2)))
 
     if cfg.radio_mode:
         # EHT 230 GHz VLBI interferometric beam convolution + false-color
         lum = 0.299 * hdr[:, :, 0] + 0.587 * hdr[:, :, 1] + 0.114 * hdr[:, :, 2]
-        lum_3 = np.repeat(lum[:, :, None], 3, axis=2)
         sigma = max(2.0, width / 95.0)
-        blurred = _gaussian_blur_rgb(lum_3, sigma)[:, :, 0]
+        blurred = _gaussian_blur_rgb(lum[:, :, None], sigma)[:, :, 0]
         # Dynamic range compression for VLBI brightness temperature
         p99 = float(np.percentile(blurred, 99.6)) + 1e-6
         norm_tb = np.clip(blurred / (p99 * 1.05), 0.0, 1.0)
@@ -904,22 +958,25 @@ def trace_scene(
             bright = np.maximum(hdr - 0.55, 0.0)
             bloom_tight = _gaussian_blur_rgb(bright, max(1.2, width / 220.0))
             bloom_wide = _gaussian_blur_rgb(bright, max(3.0, width / 65.0))
-            hdr = hdr + cfg.bloom_strength * (0.65 * bloom_tight + 0.45 * bloom_wide)
+            bloom_tight *= 0.65
+            bloom_tight += 0.45 * bloom_wide
+            hdr += cfg.bloom_strength * bloom_tight
+            del bright, bloom_tight, bloom_wide
         srgb = _aces_tonemap(hdr)
 
     rgb_u8 = np.clip(np.round(srgb * 255.0), 0, 255).astype(np.uint8)
     stats = {
         "step_budget": budget,
-        "escaped_pixels": int(np.count_nonzero(escaped_mask)),
-        "captured_pixels": int(np.count_nonzero(captured)),
+        "escaped_pixels": escaped_count,
+        "captured_pixels": captured_count,
         "opaque_pixels": opaque_count,
-        "unresolved_pixels": int(idx.size),
-        "shadow_fraction": shadow_frac,
+        "unresolved_pixels": unresolved_count,
+        "shadow_fraction": captured_count / n_pix,
         "doppler_asymmetry": doppler_asym,
         "left_mean_lum": left_lum,
         "right_mean_lum": right_lum,
         "photon_ring_pixels": float(photon_ring_hits),
-        "r_isco": r_isco,
-        "r_shadow": SCHWARZSCHILD_SHADOW_RADIUS * (1.0 - 0.038 * a_spin * a_spin),
+        "r_isco": kerr_isco_radius(cfg.spin),
+        "r_shadow": SCHWARZSCHILD_SHADOW_RADIUS * (1.0 - 0.038 * cfg.spin * cfg.spin),
     }
     return rgb_u8, stats

@@ -95,6 +95,51 @@ dark pixels. The automatic budget accounts for distance to the escape
 sphere, allows 128 extra adaptive steps and caps work at 512 steps per ray.
 Use `--max-steps` to override it.
 
+### Rays and memory
+
+Frames of up to 65,536 pixels use a single pass. Larger frames integrate
+8,192 rays at a time. Pixel centers still use full-image coordinates.
+The renderer combines the linear image before computing brightness,
+optical bloom or the radio beam. The full image and those filters still
+require memory proportional to the output dimensions.
+
+The Einstein ring example below used Linux x86-64, Python 3.12 and NumPy
+2.5.5 with one logical CPU. These are single observations per revision and
+size. Background load can change timings. The earlier revision was
+`817080c6b`. The RGB arrays and all returned diagnostics matched at both sizes.
+
+| Resolution | Earlier peak RSS | Peak RSS | Earlier CPU time | CPU time |
+| --- | ---: | ---: | ---: | ---: |
+| 1280 × 720 | 569 MiB | 145 MiB | 41.5 s | 23.6 s |
+| 1920 × 1080 | 1,243 MiB | 283 MiB | 111.2 s | 58.7 s |
+
+To measure a single frame on Linux, run the following in a fresh Python
+process for each size and revision. The peak includes Python and NumPy.
+The CPU time covers the trace and post-processing. The command never
+writes an image file.
+
+```sh
+python - <<'PYTHON'
+import hashlib
+import resource
+import time
+
+from kerrlens import get_preset, trace_scene
+
+cfg = get_preset("einstein-ring").config
+start = time.process_time()
+pixels, stats = trace_scene(cfg, 1920, 1080)
+print("CPU seconds", time.process_time() - start)
+print("Peak MiB", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+print("RGB SHA-256", hashlib.sha256(pixels.tobytes()).hexdigest())
+print(stats)
+PYTHON
+```
+
+Run `python -m pytest -q tests/test_ray_batches.py` to compare split and
+single-pass renders across all presets, including odd widths and a final
+batch containing one pixel. This also checks optical filtering across strips.
+
 The Python and Studio statistics separate captured, escaped, opaque and
 unresolved pixels. Their counts sum to the image area. The spin-zero
 regression checks the capture boundary against the conserved impact
