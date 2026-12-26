@@ -131,66 +131,85 @@ def integrate_binet_geodesic(
         d^2 u / d phi^2 + u = (3 / 2) * r_s * u^2,   u = 1 / r.
 
     Returns (captured, r_min, deflection_rad, phi_array, r_array).
+    Escapes end at infinite radius. Captures end at the horizon and use
+    zero as the deflection sentinel. Unfinished rays raise RuntimeError.
     """
+    if not all(math.isfinite(v) for v in (impact_b, r_s, r_start, max_phi)):
+        raise ValueError("ray parameters must be finite")
+    if r_s <= 0 or r_start <= 1.5 * r_s or max_phi <= 0 or steps < 1:
+        raise ValueError("start outside the photon sphere with positive r_s, max_phi and steps")
     b = float(impact_b)
-    if b <= 0.0:
-        return True, 0.0, 0.0, np.array([0.0]), np.array([r_start])
+    if b < 0:
+        raise ValueError("impact_b must be nonnegative")
+    if b == 0:
+        return True, r_s, 0.0, np.zeros(2), np.array([r_start, r_s])
 
-    u = 1.0 / float(r_start)
-    disc = (1.0 / (b * b)) - u * u * (1.0 - r_s * u)
-    if disc < 0.0:
-        return False, r_start, 0.0, np.array([0.0]), np.array([r_start])
-    du = math.sqrt(disc)
+    # Use w = b/r. Its derivative approaches one on the incoming asymptote.
+    k = r_s / b
+    w = b / r_start
+    disc = 1.0 - w * w * (1.0 - r_s / r_start)
+    if disc < -1e-14:
+        raise ValueError("incoming ray cannot reach r_start at this impact parameter")
+    v = math.sqrt(max(0.0, disc))
+    h = max_phi / steps
+    phis, radii = [0.0], [r_start]
+    turn = 0.0 if v == 0 else None
+    r_min = r_start
 
-    dphi = max_phi / float(steps)
-    phis = [0.0]
-    rs = [r_start]
-    u_max = u
-    captured = False
+    def accel(x: float) -> float:
+        return 1.5 * k * x * x - x
 
-    def deriv(u_val: float, du_val: float) -> tuple[float, float]:
-        return du_val, 1.5 * r_s * u_val * u_val - u_val
+    def advance(dt: float) -> tuple[float, float]:
+        a1 = accel(w)
+        v2, a2 = v + dt * a1 / 2, accel(w + dt * v / 2)
+        v3, a3 = v + dt * a2 / 2, accel(w + dt * v2 / 2)
+        v4, a4 = v + dt * a3, accel(w + dt * v3)
+        return (w + dt * (v + 2 * v2 + 2 * v3 + v4) / 6,
+                v + dt * (a1 + 2 * a2 + 2 * a3 + a4) / 6)
 
-    phi = 0.0
-    for _ in range(steps):
-        k1_u, k1_du = deriv(u, du)
-        k2_u, k2_du = deriv(u + 0.5 * dphi * k1_u, du + 0.5 * dphi * k1_du)
-        k3_u, k3_du = deriv(u + 0.5 * dphi * k2_u, du + 0.5 * dphi * k2_du)
-        k4_u, k4_du = deriv(u + dphi * k3_u, du + dphi * k3_du)
+    def event(component: int, threshold: float, rising: bool = False) -> float:
+        # Resolve the event within the current step using the same RK4 map.
+        lo, hi = 0.0, h
+        for _ in range(45):
+            mid = (lo + hi) / 2
+            if (advance(mid)[component] < threshold) == rising:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2
 
-        u_next = u + (dphi / 6.0) * (k1_u + 2.0 * k2_u + 2.0 * k3_u + k4_u)
-        du_next = du + (dphi / 6.0) * (k1_du + 2.0 * k2_du + 2.0 * k3_du + k4_du)
-        phi_next = phi + dphi
-
-        if u_next > u_max:
-            u_max = u_next
-
-        # Captured at event horizon r <= r_s
-        if u_next >= 1.0 / r_s:
-            captured = True
-            phis.append(phi_next)
-            rs.append(r_s)
-            break
-
-        # Escaped back to infinity (u crosses zero downward)
-        if u_next <= 0.0 and du_next < 0.0:
-            frac = u / (u - u_next + 1e-15)
-            phi_esc = phi + frac * dphi
-            phis.append(phi_esc)
-            rs.append(r_start * 10.0)
-            phi = phi_esc
-            break
-
-        u, du, phi = u_next, du_next, phi_next
-        phis.append(phi)
-        rs.append(1.0 / max(u, 1e-9))
-
-    r_min = r_s if captured else (1.0 / max(u_max, 1e-9))
-    # Total deflection for an escaping ray starting near infinity: phi_total - pi
-    # Account for finite start angle arcsin(b / r_start)
-    phi_in = math.asin(min(1.0, b / r_start))
-    deflection = 0.0 if captured else max(0.0, (phi + phi_in) - math.pi)
-    return captured, r_min, deflection, np.asarray(phis, dtype=np.float64), np.asarray(rs, dtype=np.float64)
+    critical = 0.5 * math.sqrt(27.0) * r_s
+    for i in range(steps):
+        phi = i * h
+        wn, vn = advance(h)
+        if not math.isfinite(wn) or not math.isfinite(vn):
+            raise RuntimeError("integration diverged, increase steps")
+        if wn >= b / r_s:
+            if b >= critical:
+                raise RuntimeError("unresolved critical ray, increase steps")
+            phis.append(phi + event(0, b / r_s, rising=True))
+            radii.append(r_s)
+            return True, r_s, 0.0, np.asarray(phis), np.asarray(radii)
+        if v > 0 >= vn:
+            dt = event(1, 0.0)
+            turn = phi + dt
+            r_min = b / advance(dt)[0]
+            phis.append(turn)
+            radii.append(r_min)
+        if wn <= 0 and vn < 0:
+            if turn is None or b <= critical:
+                raise RuntimeError("unresolved critical ray, increase steps")
+            end = phi + event(0, 0.0)
+            # The two asymptotes are symmetric about periapsis, regardless
+            # of where the incoming segment was truncated for display.
+            deflection = 2 * (end - turn) - math.pi
+            phis.append(end)
+            radii.append(math.inf)
+            return False, r_min, deflection, np.asarray(phis), np.asarray(radii)
+        w, v = wn, vn
+        phis.append((i + 1) * h)
+        radii.append(b / w)
+    raise RuntimeError("ray still in flight, increase max_phi and steps together")
 
 
 def novikov_thorne_temperature(

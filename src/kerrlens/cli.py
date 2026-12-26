@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from kerrlens.physics import compute_metrics
+from kerrlens.physics import compute_metrics, integrate_binet_geodesic
 from kerrlens.presets import PRESET_ORDER, PRESETS, get_preset
 from kerrlens.renderer import render_demo_gif, render_frame, render_proof_sheet
 from kerrlens.studio import run_studio
@@ -22,6 +23,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # list
     sub.add_parser("list", help="List all built-in spacetime presets.")
+
+    ray = sub.add_parser("ray", help="Trace a Schwarzschild light ray and report JSON")
+    ray.add_argument("--impact", type=float, required=True, help="Impact parameter in M")
+    ray.add_argument("--start", type=float, default=60.0, help="Initial radius in M")
+    ray.add_argument("--max-phi", type=float, default=4 * math.pi, help="Angular budget in radians")
+    ray.add_argument("--steps", type=int, default=1600)
 
     # metrics
     p_metrics = sub.add_parser("metrics", help="Print analytical GR metrics for a preset or custom parameters.")
@@ -69,6 +76,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "ray":
+        try:
+            captured, r_min, bend, phis, _ = integrate_binet_geodesic(
+                args.impact, r_start=args.start, max_phi=args.max_phi, steps=args.steps
+            )
+        except (ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps({
+            "impact_m": args.impact, "start_m": args.start, "max_phi": args.max_phi,
+            "steps": args.steps, "captured": captured, "r_min_m": r_min,
+            "angle_traveled_rad": float(phis[-1]), "deflection_rad": None if captured else bend,
+        }, indent=2, allow_nan=False))
+        return 0
 
     if args.command == "list":
         for key in PRESET_ORDER:

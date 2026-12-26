@@ -63,6 +63,22 @@ kerrlens studio --port 8765
 
 ---
 
+## Reproduce a finite-start light ray
+
+The Schwarzschild ray command reports angles in radians and distances in units of M. Keep the impact parameter fixed while changing the starting radius.
+
+```bash
+kerrlens ray --impact 7.3484692283495345 --start 8
+kerrlens ray --impact 7.3484692283495345 --start 60
+python -m pytest -q tests/test_binet.py
+```
+
+Both runs have periapsis 6 M and asymptotic bending about 1.01487543 rad. The angle traveled since launch differs. The solver locates the turning point inside the RK4 step and uses symmetry about that point to recover the missing inbound angle. The tests check against Gaussian quadrature of the radial first integral.
+
+Start outside the photon sphere with a reachable impact parameter. Rays near the capture threshold can spend many turns close to the black hole. Increase `--max-phi` and `--steps` together to preserve angular resolution. Exhausting the integration budget raises an error. Captures have JSON `deflection_rad: null`. The Python tuple keeps its zero sentinel for captures and ends escaping radius arrays at infinity. Use `np.isfinite` before plotting radii.
+
+The single-ray test targets Schwarzschild spacetime. The image presets use an approximate spin coupling, effective shadow and artistic emission models. The binary scene superposes two deflectors. These images are educational illustrations.
+
 ## Architecture
 
 ```text
