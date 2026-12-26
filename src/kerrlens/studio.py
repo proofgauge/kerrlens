@@ -22,6 +22,7 @@ STUDIO_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>kerrlens Studio — General-Relativistic Black Hole Ray-Tracer</title>
 <style>
+:root { color-scheme: dark; }
   :root {
     --bg: #07090f; --panel: #0e131f; --border: #1f2a40;
     --text: #e6eefc; --muted: #8ea2c4; --accent: #f59e0b; --accent2: #38bdf8;
