@@ -161,18 +161,29 @@ src/kerrlens/
 
 MIT — see [LICENSE](LICENSE).
 
-### Small screens
+## Studio preview and PNG downloads
 
-The Studio adapts its controls and preview to narrow windows. Resizing the page leaves the export dimensions unchanged.
+Run `kerrlens studio` and open the local address printed in the terminal.
+The controls fit narrow windows. Resizing the page leaves the exported PNG
+at 640 × 360 pixels.
 
-To check the layout locally, start `kerrlens studio` on the loopback address.
-With Node.js, Playwright and Chromium installed, run the command below in a
-second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
-The test checks the actual page at eight widths from 320 to 1280 pixels.
-Playwright is only needed for this test.
+While a frame is rendering, keep adjusting the controls. Each tab finishes
+its current request and renders only the latest settings. A dimmed image
+and its metrics belong to the previous frame. **Download PNG** becomes
+available when the new image has decoded and its metrics are ready.
+If the render fails, check that the server is running and select
+**Retry Frame**. Your settings are preserved.
+
+To test the Studio, install Node.js, Playwright and a Chromium browser.
+Start the server on the default loopback address, then run the command
+below in another terminal. The test waits for a real render, checks eight
+widths from 320 to 1280 pixels, delays a response, simulates failures and
+compares the downloaded PNG with the expected bytes. Set `STUDIO_BROWSER`
+to `firefox` or `webkit` to run with that Playwright browser installed.
+Playwright is only needed for the test.
 
 ```sh
-node tests/check-studio.cjs "$STUDIO_URL"
+node tests/check-studio.cjs http://127.0.0.1:8765
 ```
 
 ## GIF timing and export

@@ -54,6 +54,7 @@ STUDIO_HTML = """<!DOCTYPE html>
     cursor: pointer; font-family: inherit; font-size: 12px;
   }
   button.secondary { background: #172033; color: var(--text); border: 1px solid var(--border); }
+  button:disabled { opacity: 0.6; cursor: default; }
   .metrics {
     background: #090d16; border: 1px solid var(--border); border-radius: 8px;
     padding: 12px; font-size: 11px; line-height: 1.7; color: var(--muted);
@@ -68,7 +69,9 @@ STUDIO_HTML = """<!DOCTYPE html>
     border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
     background: #03050a; box-shadow: 0 20px 60px rgba(0,0,0,0.65);
   }
-  .viewport img { width: 100%; display: block; }
+  .viewport img { width: 100%; display: block; aspect-ratio: 16 / 9; }
+  .previous #preview { opacity: 0.55; }
+  .previous .metrics::before { content: "Previous frame"; display: block; color: var(--accent); }
   .status { font-size: 11px; color: var(--muted); }
 
 @media (max-width: 900px) {
@@ -116,14 +119,14 @@ STUDIO_HTML = """<!DOCTYPE html>
     </label>
 
     <button id="renderBtn">Ray-Trace Frame</button>
-    <button id="downloadBtn" class="secondary">Download PNG</button>
+    <button id="downloadBtn" class="secondary" disabled>Download PNG</button>
 
     <div class="metrics" id="metricsBox">Loading GR metrics...</div>
   </aside>
 
   <main>
-    <div class="viewport"><img id="preview" alt="kerrlens render" /></div>
-    <div class="status" id="status">Ready.</div>
+    <div class="viewport" aria-busy="true"><img id="preview" alt="kerrlens render" /></div>
+    <div class="status" id="status" role="status">Ready.</div>
   </main>
 
 <script>
@@ -137,6 +140,9 @@ const dopplerEl = document.getElementById("doppler");
 const previewEl = document.getElementById("preview");
 const statusEl = document.getElementById("status");
 const metricsEl = document.getElementById("metricsBox");
+const renderBtn = document.getElementById("renderBtn");
+const downloadBtn = document.getElementById("downloadBtn");
+const viewport = document.querySelector(".viewport");
 
 for (const p of PRESETS) {
   const opt = document.createElement("option");
@@ -162,17 +168,8 @@ function applyPreset(key) {
   syncLabels();
 }
 
-let timer = null;
-function scheduleRender() {
-  syncLabels();
-  clearTimeout(timer);
-  timer = setTimeout(doRender, 120);
-}
-
-async function doRender() {
-  const t0 = performance.now();
-  statusEl.textContent = "Integrating RK4 null geodesics...";
-  const qs = new URLSearchParams({
+function parameters() {
+  return new URLSearchParams({
     preset: presetEl.value,
     spin: spinEl.value,
     inclination: incEl.value,
@@ -182,12 +179,10 @@ async function doRender() {
     width: "640",
     height: "360"
   });
-  const res = await fetch("/api/render?" + qs.toString());
-  const data = await res.json();
-  previewEl.src = "data:image/png;base64," + data.image_b64;
-  const m = data.metrics;
-  const s = data.stats;
-  metricsEl.innerHTML =
+}
+
+function formatMetrics(m, s) {
+  return (
     "<b>Event Horizon r_+</b>: " + m.r_horizon.toFixed(3) + " M<br/>" +
     "<b>Prograde Photon Orbit</b>: " + m.r_photon_prograde.toFixed(3) + " M<br/>" +
     "<b>Kerr ISCO r_ISCO</b>: " + m.r_isco.toFixed(3) + " M<br/>" +
@@ -195,25 +190,91 @@ async function doRender() {
     "<b>Shadow Shift Delta_x</b>: " + m.shadow_shift_m.toFixed(3) + " M<br/>" +
     "<b>Doppler Asymmetry</b>: " + s.doppler_asymmetry.toFixed(2) + "x<br/>" +
     "<b>Photon Ring Pixels</b>: " + Math.round(s.photon_ring_pixels) + "<br/>" +
-    "<b>Unresolved rays</b> " + s.unresolved_pixels;
-  statusEl.textContent = "Rendered in " + Math.round(performance.now() - t0) + " ms";
+    "<b>Unresolved rays</b> " + Number(s.unresolved_pixels)
+  );
 }
 
-presetEl.addEventListener("change", () => { applyPreset(presetEl.value); doRender(); });
-for (const el of [spinEl, incEl, distEl, tempEl, dopplerEl]) {
-  el.addEventListener("input", scheduleRender);
+// Keep one request running and only the most recent edit waiting. Closing a
+// fetch would still leave the server integrating rays for the abandoned frame.
+let timer = null;
+let running = false;
+let revision = 0;
+let pending = null;
+let frame = null;
+
+function scheduleRender(delay = 0) {
+  syncLabels();
+  clearTimeout(timer);
+  pending = null;
+  revision++;
+  downloadBtn.disabled = true;
+  renderBtn.disabled = true;
+  renderBtn.textContent = "Ray-Trace Frame";
+  viewport.setAttribute("aria-busy", "true");
+  document.body.classList.toggle("previous", !!frame);
+  statusEl.textContent = "Waiting to render the latest settings...";
+  const enqueue = () => {
+    pending = { revision, query: parameters() };
+    renderNext();
+  };
+  if (delay) timer = setTimeout(enqueue, delay);
+  else enqueue();
 }
-document.getElementById("renderBtn").addEventListener("click", doRender);
-document.getElementById("downloadBtn").addEventListener("click", () => {
-  if (!previewEl.src) return;
+
+async function renderNext() {
+  if (running || !pending) return;
+  const job = pending;
+  pending = null;
+  running = true;
+  const t0 = performance.now();
+  statusEl.textContent = "Integrating RK4 null geodesics...";
+  try {
+    const res = await fetch("/api/render?" + job.query);
+    if (!res.ok) throw new Error("Render request failed");
+    const data = await res.json();
+    if (job.revision !== revision) return;
+    if (data.preset !== job.query.get("preset")) throw new Error("Unexpected preset");
+    const metrics = formatMetrics(data.metrics, data.stats);
+    const image = new Image();
+    image.src = "data:image/png;base64," + data.image_b64;
+    await image.decode();
+    if (job.revision !== revision) return;
+    frame = { src: image.src, preset: data.preset };
+    previewEl.src = frame.src;
+    metricsEl.innerHTML = metrics;
+    document.body.classList.remove("previous");
+    downloadBtn.disabled = false;
+    statusEl.textContent = "Rendered in " + Math.round(performance.now() - t0) + " ms";
+  } catch {
+    if (job.revision !== revision) return;
+    if (!frame) metricsEl.textContent = "No frame yet.";
+    renderBtn.textContent = "Retry Frame";
+    statusEl.textContent = "Render failed. Check the local server and select Retry Frame.";
+  } finally {
+    running = false;
+    if (job.revision === revision) {
+      viewport.setAttribute("aria-busy", "false");
+      renderBtn.disabled = false;
+    }
+    renderNext();
+  }
+}
+
+presetEl.addEventListener("change", () => { applyPreset(presetEl.value); scheduleRender(); });
+for (const el of [spinEl, incEl, distEl, tempEl, dopplerEl]) {
+  el.addEventListener("input", () => scheduleRender(120));
+}
+renderBtn.addEventListener("click", () => scheduleRender());
+downloadBtn.addEventListener("click", () => {
+  if (downloadBtn.disabled || !frame) return;
   const a = document.createElement("a");
-  a.href = previewEl.src;
-  a.download = "kerrlens-" + presetEl.value + ".png";
+  a.href = frame.src;
+  a.download = "kerrlens-" + frame.preset + ".png";
   a.click();
 });
 
-applyPreset(PRESETS[0].key);
-doRender();
+applyPreset(presetEl.value);
+scheduleRender();
 </script>
 </body>
 </html>
