@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from kerrlens import _gif
 from kerrlens.physics import SpacetimeConfig, compute_metrics, trace_scene
 from kerrlens.presets import PRESET_ORDER, PRESETS, get_preset
 
@@ -199,6 +200,7 @@ def render_demo_gif(
     fps: int = 10,
 ) -> Path:
     """Render a smooth looping inclination & orbital flyby GIF (< 8 MB)."""
+    _gif.validate(frames, fps)
     spec = get_preset(preset)
     base = spec.config
     pil_frames: list[Image.Image] = []
@@ -227,16 +229,4 @@ def render_demo_gif(
         )
         pil_frames.append(img.convert("P", palette=Image.Palette.ADAPTIVE, colors=220))
 
-    dest = Path(out_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    duration_ms = max(40, int(round(1000.0 / float(fps))))
-    pil_frames[0].save(
-        dest,
-        format="GIF",
-        save_all=True,
-        append_images=pil_frames[1:],
-        duration=duration_ms,
-        loop=0,
-        optimize=True,
-    )
-    return dest
+    return _gif.save(out_path, pil_frames, fps)
