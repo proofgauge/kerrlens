@@ -69,6 +69,14 @@ STUDIO_HTML = """<!DOCTYPE html>
   }
   .viewport img { width: 100%; display: block; }
   .status { font-size: 11px; color: var(--muted); }
+
+@media (max-width: 900px) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  aside, main { min-width: 0; padding: 14px; }
+  .row { flex-wrap: wrap; gap: 6px; }
+  label, input, select { min-width: 0; }
+  .metrics { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
 </style>
 </head>
 <body>
