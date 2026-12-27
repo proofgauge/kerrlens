@@ -8,6 +8,7 @@ import math
 from dataclasses import asdict, replace
 from pathlib import Path
 
+from kerrlens._output import staged_image
 from kerrlens.physics import compute_metrics, integrate_binet_geodesic
 from kerrlens.presets import PRESET_ORDER, PRESETS, get_preset
 from kerrlens.renderer import render_demo_gif, render_frame, render_proof_sheet
@@ -143,10 +144,10 @@ def _execute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if args.no_doppler:
             cfg = replace(cfg, doppler_beaming=False)
 
-        img, stats = render_frame(cfg, width=args.width, height=args.height, show_hud=not args.no_hud)
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out, format="PNG")
+        with staged_image(out, ".png") as pending:
+            img, stats = render_frame(cfg, width=args.width, height=args.height, show_hud=not args.no_hud)
+            img.save(pending, format="PNG")
         print(
             f"Saved {out} ({args.width}x{args.height})  "
             f"shadow={stats['shadow_fraction'] * 100:.1f}%  "

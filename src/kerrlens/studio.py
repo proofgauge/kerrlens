@@ -110,13 +110,14 @@ STUDIO_HTML = """<!DOCTYPE html>
 
     <label>
       <div class="row"><span>Disk Temperature (K)</span><span class="val" id="tempVal">6200</span></div>
-      <input id="temp" type="range" min="2500" max="14000" step="100" value="6200" />
+      <input id="temp" type="range" min="2500" max="14000" step="100" value="6200" aria-describedby="diskNote" />
     </label>
 
     <label class="toggle">
       <span>Relativistic Doppler Beaming (g^4)</span>
-      <input id="doppler" type="checkbox" checked />
+      <input id="doppler" type="checkbox" checked aria-describedby="diskNote" />
     </label>
+    <div class="status" id="diskNote" hidden>This preset has no disk. Temperature and beaming changes have no effect.</div>
 
     <button id="renderBtn">Ray-Trace Frame</button>
     <button id="downloadBtn" class="secondary" disabled>Download PNG</button>
@@ -165,6 +166,7 @@ function applyPreset(key) {
   distEl.value = p.distance_rs;
   tempEl.value = p.disk_temp_k;
   dopplerEl.checked = p.doppler_beaming;
+  document.getElementById("diskNote").hidden = p.disk_enabled;
   syncLabels();
 }
 
@@ -188,7 +190,7 @@ function formatMetrics(m, s) {
     "<b>Kerr ISCO r_ISCO</b>: " + m.r_isco.toFixed(3) + " M<br/>" +
     "<b>Shadow Radius r_sh</b>: " + m.r_shadow.toFixed(3) + " M<br/>" +
     "<b>Shadow Shift Delta_x</b>: " + m.shadow_shift_m.toFixed(3) + " M<br/>" +
-    "<b>Doppler Asymmetry</b>: " + s.doppler_asymmetry.toFixed(2) + "x<br/>" +
+    "<b>Left / right brightness</b>: " + s.doppler_asymmetry.toFixed(2) + "x<br/>" +
     "<b>Photon Ring Pixels</b>: " + Math.round(s.photon_ring_pixels) + "<br/>" +
     "<b>Unresolved rays</b> " + Number(s.unresolved_pixels)
   );
@@ -295,6 +297,7 @@ def _preset_payload() -> list[dict[str, Any]]:
                 "inclination_deg": c.inclination_deg,
                 "distance_rs": c.distance_rs,
                 "disk_temp_k": c.disk_temp_k,
+                "disk_enabled": c.disk_enabled,
                 "doppler_beaming": c.doppler_beaming,
             }
         )

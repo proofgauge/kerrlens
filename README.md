@@ -15,9 +15,9 @@
 | `gargantua-edge` | `0.950` | `84°` | Fast Kerr edge-on black hole, golden-white $g^4$ Doppler-beamed disk & crisp $n=1$ photon ring |
 | `m87-eht-radio` | `0.900` | `24°` | Event Horizon Telescope 230 GHz VLBI interferometric beam PSF & asymmetric bright crescent |
 | `einstein-ring` | `0.000` | `90°` | Pure Schwarzschild gravitational lens distorting an aligned spiral galaxy into a blue Einstein ring |
-| `polar-quasar` | `0.880` | `15°` | Face-on active galactic nucleus with turbulent spiral accretion disk & Blandford-Znajek polar jet glow |
+| `polar-quasar` | `0.880` | `18°` | Face-on active galactic nucleus with turbulent spiral accretion disk & Blandford-Znajek polar jet glow |
 | `extreme-kerr` | `0.998` | `86°` | Near-extremal Kerr spin showing dramatic D-shaped asymmetric shadow shift $\Delta x_{\text{sh}}$ & fierce blueshift |
-| `binary-inspiral` | `0.700` | `77°` | Dual-mass binary black hole gravitational lensing with circumbinary disk & glowing tidal bridge |
+| `binary-inspiral` | `0.700` | `74°` | Dual-mass binary black hole gravitational lensing with circumbinary disk & glowing tidal bridge |
 
 ---
 
@@ -62,6 +62,38 @@ kerrlens studio --port 8765
 ```
 
 ---
+
+## Label a classroom illustration
+
+Use a small still to compare the settings in Studio with the saved diagram.
+
+```sh
+kerrlens render --preset einstein-ring --spin 0.8 --width 320 --height 180 --out ring.png
+kerrlens render --preset gargantua-edge --no-doppler --width 320 --height 180 --out disk.png
+```
+
+The first image uses a Kerr lens at spin 0.800. The second retains the
+disk with Doppler beaming off. **Pure Lens** denotes a scene with no disk.
+Studio flags controls that have no effect on a diskless view. The L/R
+reading compares mean brightness in the left and right halves before
+post-processing. Several scene features can affect that ratio.
+
+When a changed setting would contradict a preset caption, the built-in
+heading describes the current view. Python callers can still pass their
+own `title` and `subtitle` to `render_frame`. Narrow frames use fewer
+complete readings, omit subtitles that do not fit and shorten long titles
+with an ellipsis. For a clean image, use `--no-hud` or `show_hud=False`.
+The overlay does not change the traced resolution or the ray statistics.
+
+Use `.png` for frames and sheets and `.gif` for flybys. Extensionless
+filenames remain supported. A conflicting extension or a symbolic link at
+the final output name is rejected before tracing. The encoder writes
+beside the destination, checks for intervening changes and replaces the
+previous regular file only after a successful save. Leave room for both
+files and avoid concurrent writers.
+
+Run `python -m pytest -q tests/test_illustration_exports.py` for the
+label, thumbnail and file protection checks.
 
 ## Reproduce a finite-start light ray
 

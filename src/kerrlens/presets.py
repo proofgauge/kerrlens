@@ -99,7 +99,7 @@ PRESET_TABLE: tuple[PresetSpec, ...] = (
     PresetSpec(
         key="polar-quasar",
         title="POLAR QUASAR AGN",
-        subtitle="Face-on (15 deg) · Turbulent spiral disk & twin-jet glow",
+        subtitle="Face-on (18 deg) · Turbulent spiral disk & twin-jet glow",
         config=SpacetimeConfig(
             name="polar-quasar",
             spin=0.88,

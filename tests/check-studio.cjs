@@ -40,6 +40,8 @@ async function checkRendering(page, root) {
   });
   const started = page.waitForRequest(req => new URL(req.url()).pathname === "/api/render");
   await preset.selectOption("polar-quasar");
+  assert.equal(await page.locator("#inc").inputValue(), "18");
+  assert.ok(await page.locator("#diskNote").isHidden());
   await started;
   try {
     assert.ok(await download.isDisabled(), "download must wait for the selected preset");
@@ -53,6 +55,7 @@ async function checkRendering(page, root) {
     // Allow a full debounce interval to pass while the original render is busy.
     await page.waitForTimeout(400);
     await preset.selectOption("einstein-ring");
+    assert.ok(await page.locator("#diskNote").isVisible());
     await page.waitForTimeout(200);
     assert.equal(requests.length, 1, "Only one request may run at a time");
     assert.equal(await page.locator("#preview").getAttribute("src"), previous);
