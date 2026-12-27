@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from kerrlens import _gif
+from kerrlens._output import staged_image
 from kerrlens.physics import SpacetimeConfig, compute_metrics, trace_scene
 from kerrlens.presets import PRESET_ORDER, PRESETS, get_preset
 
@@ -33,6 +36,48 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageF
     return ImageFont.load_default()
 
 
+def _captions(cfg: SpacetimeConfig) -> tuple[str, str | None]:
+    spec = PRESETS.get(cfg.name)
+    if spec is None:
+        return cfg.name.upper(), None
+    # The stock captions describe a particular view, including its spin,
+    # viewing angle and disk. Keep them only when those settings still match.
+    fields = ("spin", "inclination_deg", "disk_enabled")
+    if cfg.disk_enabled:
+        fields += ("disk_temp_k", "doppler_beaming")
+    if all(getattr(cfg, field) == getattr(spec.config, field) for field in fields):
+        return spec.title, spec.subtitle
+    title = "SCHWARZSCHILD LENS" if cfg.spin == 0 else "KERR LENS"
+    if cfg.binary_separation_m > 0:
+        title = "BINARY LENS"
+    disk = f"Disk {cfg.disk_temp_k:g} K" if cfg.disk_enabled else "No accretion disk"
+    return title, f"{spec.key} preset · {disk}"
+
+
+def _first_that_fits(draw, font, available: int, *choices: str) -> str:
+    for text in choices:
+        if draw.textbbox((0, 0), text, font=font)[2] <= available:
+            return text
+    return ""
+
+
+def _fit_title(draw, font, available: int, text: str) -> str:
+    if _first_that_fits(draw, font, available, text):
+        return text
+    # Bound the search even for long user-supplied titles.
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _first_that_fits(draw, font, available, text[:mid] + "..."):
+            low = mid
+        else:
+            high = mid - 1
+    prefix = text[:low].rstrip()
+    if low < len(text) and not text[low].isspace() and " " in prefix:
+        prefix = prefix.rsplit(" ", 1)[0]
+    return prefix + "..." if prefix else ""
+
+
 def _draw_hud(
     img: Image.Image,
     cfg: SpacetimeConfig,
@@ -45,18 +90,47 @@ def _draw_hud(
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    scale = max(0.75, min(1.35, w / 640.0))
+    scale = max(0.75, min(1.35, w / 640.0, h / 180.0))
     f_title = _load_font(int(14 * scale), bold=True)
     f_sub = _load_font(int(10.5 * scale), bold=False)
     f_hud = _load_font(int(10.5 * scale), bold=False)
 
     m = compute_metrics(cfg)
     pad = int(10 * scale)
+    available = w - 4 * pad
+    strip_h = int(24 * scale)
+    y0 = h - strip_h - pad
+
+    if not cfg.disk_enabled:
+        doppler_tag = "Pure Lens"
+    elif not cfg.doppler_beaming:
+        doppler_tag = "Doppler off"
+    else:
+        doppler_tag = f"Doppler on · L/R {stats['doppler_asymmetry']:.2f}x"
+    spin = f"a*={m.spin:.3f}" if round(m.spin, 3) == m.spin else f"a*={m.spin:g}"
+    inc = f"inc={m.inclination_deg:g} deg"
+    dist = f"D={m.distance_rs:.1f} r_s" if round(m.distance_rs, 1) == m.distance_rs else f"D={m.distance_rs:g} r_s"
+    fields = (spin, f"r_ISCO={m.r_isco:.2f}M", f"r_sh={m.r_shadow:.2f}M", inc, dist, doppler_tag)
+    # Remove whole fields instead of cutting a value or its unit in half.
+    hud_line = _first_that_fits(
+        draw, f_hud, available, "  |  ".join(fields), "  ".join(fields),
+        f"{spin}  {inc}  {dist}  {doppler_tag}", f"{spin}  {inc}  {doppler_tag}",
+        f"{spin}  {inc}", spin,
+    )
+    if y0 < pad:
+        hud_line = ""
 
     # Top-left title pill
-    if title:
+    title = _fit_title(draw, f_title, available, title or "")
+    top_space = (y0 if hud_line else h) - 2 * pad
+    if title and top_space >= int(22 * scale):
+        if subtitle and top_space >= int(34 * scale):
+            subtitle = _first_that_fits(draw, f_sub, available, subtitle)
+        else:
+            subtitle = None
         top_h = int((34 if subtitle else 22) * scale)
-        top_w = min(w - 2 * pad, int(360 * scale))
+        widest = max(draw.textlength(title, font=f_title), draw.textlength(subtitle or "", font=f_sub))
+        top_w = min(w - 2 * pad, max(int(360 * scale), math.ceil(widest) + 2 * pad))
         draw.rounded_rectangle(
             [pad, pad, pad + top_w, pad + top_h],
             radius=int(6 * scale),
@@ -74,31 +148,18 @@ def _draw_hud(
             )
 
     # Bottom full-width compact telemetry strip
-    strip_h = int(24 * scale)
-    y0 = h - strip_h - pad
-    draw.rounded_rectangle(
-        [pad, y0, w - pad, y0 + strip_h],
-        radius=int(5 * scale),
-        fill=(8, 11, 18, 195),
-        outline=(80, 105, 145, 105),
-        width=1,
-    )
-
-    doppler_tag = f"Doppler {stats['doppler_asymmetry']:.2f}x" if cfg.doppler_beaming and cfg.disk_enabled else "Pure Lens"
-    hud_line = (
-        f"a*={m.spin:.3f}  |  "
-        f"r_ISCO={m.r_isco:.2f}M  |  "
-        f"r_sh={m.r_shadow:.2f}M  |  "
-        f"inc={m.inclination_deg:.0f} deg  |  "
-        f"D={m.distance_rs:.1f} r_s  |  "
-        f"{doppler_tag}"
-    )
-    draw.text(
-        (pad + int(10 * scale), y0 + int(6 * scale)),
-        hud_line,
-        font=f_hud,
-        fill=(220, 232, 248, 245),
-    )
+    if hud_line:
+        draw.rounded_rectangle(
+            [pad, y0, w - pad, y0 + strip_h],
+            radius=int(5 * scale),
+            fill=(8, 11, 18, 195),
+            outline=(80, 105, 145, 105),
+            width=1,
+        )
+        draw.text(
+            (2 * pad, y0 + int(6 * scale)), hud_line,
+            font=f_hud, fill=(220, 232, 248, 245),
+        )
 
     composed = Image.alpha_composite(img.convert("RGBA"), overlay)
     return composed.convert("RGB")
@@ -116,9 +177,9 @@ def render_frame(
     rgb, stats = trace_scene(cfg, width=width, height=height)
     img = Image.fromarray(rgb, mode="RGB")
     if show_hud:
-        preset_meta = PRESETS.get(cfg.name)
-        t_label = title if title is not None else (preset_meta.title if preset_meta else cfg.name.upper())
-        s_label = subtitle if subtitle is not None else (preset_meta.subtitle if preset_meta else None)
+        auto_title, auto_subtitle = _captions(cfg)
+        t_label = title if title is not None else auto_title
+        s_label = subtitle if subtitle is not None else auto_subtitle
         img = _draw_hud(img, cfg, stats, title=t_label, subtitle=s_label)
     return img, stats
 
@@ -129,6 +190,13 @@ def render_proof_sheet(
     panel_height: int = 360,
 ) -> Path:
     """Render all 6 presets into a museum-grade 3x2 comparison proof sheet."""
+    dest = Path(out_path)
+    with staged_image(dest, ".png") as pending:
+        _proof_sheet(panel_width, panel_height).save(pending, format="PNG", optimize=True)
+    return dest
+
+
+def _proof_sheet(panel_width: int, panel_height: int) -> Image.Image:
     cols, rows = 3, 2
     gap = 14
     header_h = 62
@@ -143,18 +211,19 @@ def render_proof_sheet(
     f_sub = _load_font(12, bold=False)
     f_ftr = _load_font(11, bold=False)
 
-    draw.text(
-        (gap, 12),
+    available = total_w - 2 * gap
+    heading = _first_that_fits(
+        draw, f_hdr, available,
         "KERRLENS v1.0  —  GENERAL-RELATIVISTIC BLACK HOLE RAY-TRACER",
-        font=f_hdr,
-        fill=(242, 247, 255),
+        "KERRLENS  ·  BLACK HOLE VIEWS", "KERRLENS",
     )
-    draw.text(
-        (gap, 40),
+    subheading = _first_that_fits(
+        draw, f_sub, available,
         "Vectorized NumPy RK4 Null Geodesics  ·  Kerr Bardeen-Press-Teukolsky ISCO  ·  Novikov-Thorne Disk  ·  g^4 Relativistic Doppler Beaming",
-        font=f_sub,
-        fill=(148, 172, 206),
+        "Six views of gravitational lensing", "Six views",
     )
+    draw.text((gap, 12), heading, font=f_hdr, fill=(242, 247, 255))
+    draw.text((gap, 40), subheading, font=f_sub, fill=(148, 172, 206))
 
     for idx, key in enumerate(PRESET_ORDER):
         spec = get_preset(key)
@@ -177,17 +246,14 @@ def render_proof_sheet(
             width=1,
         )
 
-    draw.text(
-        (gap, total_h - footer_h + 6),
+    footer = _first_that_fits(
+        draw, f_ftr, available,
         "proofgauge/kerrlens  ·  Geometric units G = c = M = 1 (r_s = 2M, r_sh = sqrt(27) M ~= 5.20M)  ·  MIT License",
-        font=f_ftr,
-        fill=(118, 136, 166),
+        "proofgauge/kerrlens  ·  G = c = M = 1  ·  MIT License", "MIT License",
     )
+    draw.text((gap, total_h - footer_h + 6), footer, font=f_ftr, fill=(118, 136, 166))
 
-    dest = Path(out_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(dest, format="PNG", optimize=True)
-    return dest
+    return sheet
 
 
 def render_demo_gif(
@@ -199,9 +265,13 @@ def render_demo_gif(
     fps: int = 10,
 ) -> Path:
     """Render a smooth looping inclination & orbital flyby GIF (< 8 MB)."""
+    _gif.validate(frames, fps)
+    return _gif.save(out_path, _flyby(preset, width, height, frames), fps)
+
+
+def _flyby(preset: str, width: int, height: int, frames: int) -> Iterator[Image.Image]:
     spec = get_preset(preset)
     base = spec.config
-    pil_frames: list[Image.Image] = []
 
     for i in range(frames):
         t = 2.0 * math.pi * (i / float(frames))
@@ -216,7 +286,6 @@ def render_demo_gif(
             azimuth_deg=az,
             distance_rs=dist,
             disk_phase=phase,
-            max_steps=185,
         )
         img, _ = render_frame(
             frame_cfg,
@@ -226,18 +295,4 @@ def render_demo_gif(
             title=spec.title,
             subtitle="Relativistic Flyby · RK4 Null Geodesics",
         )
-        pil_frames.append(img.convert("P", palette=Image.Palette.ADAPTIVE, colors=220))
-
-    dest = Path(out_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    duration_ms = max(40, int(round(1000.0 / float(fps))))
-    pil_frames[0].save(
-        dest,
-        format="GIF",
-        save_all=True,
-        append_images=pil_frames[1:],
-        duration=duration_ms,
-        loop=0,
-        optimize=True,
-    )
-    return dest
+        yield img.convert("P", palette=Image.Palette.ADAPTIVE, colors=220)

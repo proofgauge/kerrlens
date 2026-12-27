@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from kerrlens.physics import compute_metrics
+from kerrlens._output import staged_image
+from kerrlens.physics import compute_metrics, integrate_binet_geodesic
 from kerrlens.presets import PRESET_ORDER, PRESETS, get_preset
 from kerrlens.renderer import render_demo_gif, render_frame, render_proof_sheet
 from kerrlens.studio import run_studio
@@ -22,6 +24,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # list
     sub.add_parser("list", help="List all built-in spacetime presets.")
+
+    ray = sub.add_parser("ray", help="Trace a Schwarzschild light ray and report JSON")
+    ray.add_argument("--impact", type=float, required=True, help="Impact parameter in M")
+    ray.add_argument("--start", type=float, default=60.0, help="Initial radius in M")
+    ray.add_argument("--max-phi", type=float, default=4 * math.pi, help="Angular budget in radians")
+    ray.add_argument("--steps", type=int, default=1600)
 
     # metrics
     p_metrics = sub.add_parser("metrics", help="Print analytical GR metrics for a preset or custom parameters.")
@@ -40,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--inclination", type=float, default=None)
     p_render.add_argument("--distance", type=float, default=None, help="Camera distance in r_s.")
     p_render.add_argument("--temp", type=float, default=None, help="Peak Novikov-Thorne disk temp (K).")
+    p_render.add_argument("--max-steps", type=int, help="Per-ray integration budget")
     p_render.add_argument("--no-doppler", action="store_true", help="Disable relativistic g^4 Doppler beaming.")
     p_render.add_argument("--no-hud", action="store_true", help="Omit telemetry HUD overlay.")
 
@@ -70,6 +79,27 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    try:
+        return _execute(args, parser)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+
+def _execute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.command == "ray":
+        try:
+            captured, r_min, bend, phis, _ = integrate_binet_geodesic(
+                args.impact, r_start=args.start, max_phi=args.max_phi, steps=args.steps
+            )
+        except (ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps({
+            "impact_m": args.impact, "start_m": args.start, "max_phi": args.max_phi,
+            "steps": args.steps, "captured": captured, "r_min_m": r_min,
+            "angle_traveled_rad": float(phis[-1]), "deflection_rad": None if captured else bend,
+        }, indent=2, allow_nan=False))
+        return 0
+
     if args.command == "list":
         for key in PRESET_ORDER:
             spec = PRESETS[key]
@@ -80,12 +110,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "metrics":
         cfg = get_preset(args.preset).config
         if args.spin is not None:
-            cfg = replace(cfg, spin=max(0.0, min(0.998, args.spin)))
+            cfg = replace(cfg, spin=args.spin)
         if args.inclination is not None:
             cfg = replace(cfg, inclination_deg=args.inclination)
         m = compute_metrics(cfg)
         if args.json:
-            print(json.dumps(asdict(m), indent=2))
+            print(json.dumps(asdict(m), indent=2, allow_nan=False))
         else:
             print(f"Preset:                {cfg.name}")
             print(f"Kerr spin a*:          {m.spin:.4f}")
@@ -102,24 +132,28 @@ def main(argv: list[str] | None = None) -> int:
         spec = get_preset(args.preset)
         cfg = spec.config
         if args.spin is not None:
-            cfg = replace(cfg, spin=max(0.0, min(0.998, args.spin)))
+            cfg = replace(cfg, spin=args.spin)
         if args.inclination is not None:
             cfg = replace(cfg, inclination_deg=args.inclination)
         if args.distance is not None:
             cfg = replace(cfg, distance_rs=args.distance)
         if args.temp is not None:
             cfg = replace(cfg, disk_temp_k=args.temp)
+        if args.max_steps is not None:
+            cfg = replace(cfg, max_steps=args.max_steps)
         if args.no_doppler:
             cfg = replace(cfg, doppler_beaming=False)
 
-        img, stats = render_frame(cfg, width=args.width, height=args.height, show_hud=not args.no_hud)
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out, format="PNG")
+        with staged_image(out, ".png") as pending:
+            img, stats = render_frame(cfg, width=args.width, height=args.height, show_hud=not args.no_hud)
+            img.save(pending, format="PNG")
         print(
             f"Saved {out} ({args.width}x{args.height})  "
             f"shadow={stats['shadow_fraction'] * 100:.1f}%  "
-            f"doppler={stats['doppler_asymmetry']:.2f}x"
+            f"doppler={stats['doppler_asymmetry']:.2f}x  "
+            f"unresolved={stats['unresolved_pixels']}/{args.width * args.height}  "
+            f"budget={stats['step_budget']}"
         )
         return 0
 

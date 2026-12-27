@@ -42,7 +42,24 @@ class SpacetimeConfig:
     binary_separation_m: float = 0.0  # >0 enables dual-mass binary black hole lensing
     binary_mass_ratio: float = 0.55  # M2 / M1 for binary mode
     bloom_strength: float = 0.42
-    max_steps: int = 210
+    max_steps: int | None = None  # None budgets both the inbound and outbound legs
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.spin <= 0.998:
+            raise ValueError("spin must be in [0, 0.998]")
+        if not 0 <= self.inclination_deg <= 180:
+            raise ValueError("inclination must be in [0, 180] degrees")
+        if not 0 < self.fov_deg < 180:
+            raise ValueError("field of view must be between 0 and 180 degrees")
+        if not self.distance_rs > 1 or math.ulp(self.distance_rs * 2) >= 0.65:
+            raise ValueError("camera must be outside one Schwarzschild radius at finite precision")
+        if not math.isfinite(self.disk_temp_k) or self.disk_temp_k <= 0:
+            raise ValueError("disk temperature must be finite and positive")
+        if self.max_steps is not None and (
+            not isinstance(self.max_steps, int) or self.max_steps <= 0
+        ):
+            raise ValueError("max_steps must be a positive integer")
+
 
 
 @dataclass(frozen=True)
@@ -131,66 +148,85 @@ def integrate_binet_geodesic(
         d^2 u / d phi^2 + u = (3 / 2) * r_s * u^2,   u = 1 / r.
 
     Returns (captured, r_min, deflection_rad, phi_array, r_array).
+    Escapes end at infinite radius. Captures end at the horizon and use
+    zero as the deflection sentinel. Unfinished rays raise RuntimeError.
     """
+    if not all(math.isfinite(v) for v in (impact_b, r_s, r_start, max_phi)):
+        raise ValueError("ray parameters must be finite")
+    if r_s <= 0 or r_start <= 1.5 * r_s or max_phi <= 0 or steps < 1:
+        raise ValueError("start outside the photon sphere with positive r_s, max_phi and steps")
     b = float(impact_b)
-    if b <= 0.0:
-        return True, 0.0, 0.0, np.array([0.0]), np.array([r_start])
+    if b < 0:
+        raise ValueError("impact_b must be nonnegative")
+    if b == 0:
+        return True, r_s, 0.0, np.zeros(2), np.array([r_start, r_s])
 
-    u = 1.0 / float(r_start)
-    disc = (1.0 / (b * b)) - u * u * (1.0 - r_s * u)
-    if disc < 0.0:
-        return False, r_start, 0.0, np.array([0.0]), np.array([r_start])
-    du = math.sqrt(disc)
+    # Use w = b/r. Its derivative approaches one on the incoming asymptote.
+    k = r_s / b
+    w = b / r_start
+    disc = 1.0 - w * w * (1.0 - r_s / r_start)
+    if disc < -1e-14:
+        raise ValueError("incoming ray cannot reach r_start at this impact parameter")
+    v = math.sqrt(max(0.0, disc))
+    h = max_phi / steps
+    phis, radii = [0.0], [r_start]
+    turn = 0.0 if v == 0 else None
+    r_min = r_start
 
-    dphi = max_phi / float(steps)
-    phis = [0.0]
-    rs = [r_start]
-    u_max = u
-    captured = False
+    def accel(x: float) -> float:
+        return 1.5 * k * x * x - x
 
-    def deriv(u_val: float, du_val: float) -> tuple[float, float]:
-        return du_val, 1.5 * r_s * u_val * u_val - u_val
+    def advance(dt: float) -> tuple[float, float]:
+        a1 = accel(w)
+        v2, a2 = v + dt * a1 / 2, accel(w + dt * v / 2)
+        v3, a3 = v + dt * a2 / 2, accel(w + dt * v2 / 2)
+        v4, a4 = v + dt * a3, accel(w + dt * v3)
+        return (w + dt * (v + 2 * v2 + 2 * v3 + v4) / 6,
+                v + dt * (a1 + 2 * a2 + 2 * a3 + a4) / 6)
 
-    phi = 0.0
-    for _ in range(steps):
-        k1_u, k1_du = deriv(u, du)
-        k2_u, k2_du = deriv(u + 0.5 * dphi * k1_u, du + 0.5 * dphi * k1_du)
-        k3_u, k3_du = deriv(u + 0.5 * dphi * k2_u, du + 0.5 * dphi * k2_du)
-        k4_u, k4_du = deriv(u + dphi * k3_u, du + dphi * k3_du)
+    def event(component: int, threshold: float, rising: bool = False) -> float:
+        # Resolve the event within the current step using the same RK4 map.
+        lo, hi = 0.0, h
+        for _ in range(45):
+            mid = (lo + hi) / 2
+            if (advance(mid)[component] < threshold) == rising:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2
 
-        u_next = u + (dphi / 6.0) * (k1_u + 2.0 * k2_u + 2.0 * k3_u + k4_u)
-        du_next = du + (dphi / 6.0) * (k1_du + 2.0 * k2_du + 2.0 * k3_du + k4_du)
-        phi_next = phi + dphi
-
-        if u_next > u_max:
-            u_max = u_next
-
-        # Captured at event horizon r <= r_s
-        if u_next >= 1.0 / r_s:
-            captured = True
-            phis.append(phi_next)
-            rs.append(r_s)
-            break
-
-        # Escaped back to infinity (u crosses zero downward)
-        if u_next <= 0.0 and du_next < 0.0:
-            frac = u / (u - u_next + 1e-15)
-            phi_esc = phi + frac * dphi
-            phis.append(phi_esc)
-            rs.append(r_start * 10.0)
-            phi = phi_esc
-            break
-
-        u, du, phi = u_next, du_next, phi_next
-        phis.append(phi)
-        rs.append(1.0 / max(u, 1e-9))
-
-    r_min = r_s if captured else (1.0 / max(u_max, 1e-9))
-    # Total deflection for an escaping ray starting near infinity: phi_total - pi
-    # Account for finite start angle arcsin(b / r_start)
-    phi_in = math.asin(min(1.0, b / r_start))
-    deflection = 0.0 if captured else max(0.0, (phi + phi_in) - math.pi)
-    return captured, r_min, deflection, np.asarray(phis, dtype=np.float64), np.asarray(rs, dtype=np.float64)
+    critical = 0.5 * math.sqrt(27.0) * r_s
+    for i in range(steps):
+        phi = i * h
+        wn, vn = advance(h)
+        if not math.isfinite(wn) or not math.isfinite(vn):
+            raise RuntimeError("integration diverged, increase steps")
+        if wn >= b / r_s:
+            if b >= critical:
+                raise RuntimeError("unresolved critical ray, increase steps")
+            phis.append(phi + event(0, b / r_s, rising=True))
+            radii.append(r_s)
+            return True, r_s, 0.0, np.asarray(phis), np.asarray(radii)
+        if v > 0 >= vn:
+            dt = event(1, 0.0)
+            turn = phi + dt
+            r_min = b / advance(dt)[0]
+            phis.append(turn)
+            radii.append(r_min)
+        if wn <= 0 and vn < 0:
+            if turn is None or b <= critical:
+                raise RuntimeError("unresolved critical ray, increase steps")
+            end = phi + event(0, 0.0)
+            # The two asymptotes are symmetric about periapsis, regardless
+            # of where the incoming segment was truncated for display.
+            deflection = 2 * (end - turn) - math.pi
+            phis.append(end)
+            radii.append(math.inf)
+            return False, r_min, deflection, np.asarray(phis), np.asarray(radii)
+        w, v = wn, vn
+        phis.append((i + 1) * h)
+        radii.append(b / w)
+    raise RuntimeError("ray still in flight, increase max_phi and steps together")
 
 
 def novikov_thorne_temperature(
@@ -381,18 +417,28 @@ def _gaussian_blur_rgb(img: np.ndarray, sigma: float) -> np.ndarray:
     kernel = np.exp(-0.5 * (x / sigma) ** 2)
     kernel /= kernel.sum()
 
-    h, w, c = img.shape
-    # Horizontal pass
-    pad_x = np.pad(img, ((0, 0), (radius, radius), (0, 0)), mode="edge")
+    h, w, _ = img.shape
+    # Keep the weighted taps in cache. Each output row reads its neighbors
+    # from the full horizontal result. Only the real image boundary is padded.
+    rows = max(1, 32_768 // w)
     tmp = np.zeros_like(img)
-    for k_idx, kv in enumerate(kernel):
-        tmp += kv * pad_x[:, k_idx : k_idx + w, :]
+    for start in range(0, h, rows):
+        band = tmp[start : start + rows]
+        source = np.pad(img[start : start + rows], ((0, 0), (radius, radius), (0, 0)), mode="edge")
+        for k, weight in enumerate(kernel):
+            band += weight * source[:, k : k + w]
 
-    # Vertical pass
-    pad_y = np.pad(tmp, ((radius, radius), (0, 0), (0, 0)), mode="edge")
     out = np.zeros_like(img)
-    for k_idx, kv in enumerate(kernel):
-        out += kv * pad_y[k_idx : k_idx + h, :, :]
+    for start in range(0, h, rows):
+        band = out[start : start + rows]
+        top = start - radius
+        bottom = start + len(band) + radius
+        source = tmp[max(0, top) : bottom]
+        if top < 0 or bottom > h:
+            border = (max(0, -top), max(0, bottom - h))
+            source = np.pad(source, (border, (0, 0), (0, 0)), mode="edge")
+        for k, weight in enumerate(kernel):
+            band += weight * source[k : k + len(band)]
     return out
 
 
@@ -412,18 +458,32 @@ def _aces_tonemap(hdr: np.ndarray) -> np.ndarray:
     return mapped ** (1.0 / 2.2)
 
 
-def trace_scene(
-    cfg: SpacetimeConfig,
-    width: int = 640,
-    height: int = 360,
-) -> tuple[np.ndarray, dict[str, float]]:
-    """Vectorized pure-NumPy RK4 general-relativistic ray-tracer.
+# Bound the RK4 working arrays independently of output resolution. The final
+# image and optical effects still need space proportional to the full canvas.
+_RAYS_PER_BATCH = 8_192
+_SINGLE_BATCH_LIMIT = 65_536
 
-    Returns:
-        rgb_u8: uint8 image array of shape (height, width, 3).
-        stats: runtime diagnostics (shadow_fraction, doppler_asymmetry, min_r, photon_ring_hits).
-    """
-    a_spin = max(0.0, min(0.998, float(cfg.spin)))
+
+@dataclass(frozen=True)
+class _RayBatch:
+    hdr: np.ndarray
+    captured: int
+    escaped: int
+    opaque: int
+    unresolved: int
+    photon_ring: int
+
+
+def _trace_batch(
+    cfg: SpacetimeConfig,
+    u_flat: np.ndarray,
+    v_flat: np.ndarray,
+    r_escape: float,
+    budget: int,
+) -> _RayBatch:
+    """Integrate independent rays at the supplied full-image pixel centers."""
+    n_pix = u_flat.size
+    a_spin = cfg.spin
     r_s = SCHWARZSCHILD_RADIUS
     r_plus = kerr_horizon_radius(a_spin)
     r_isco = kerr_isco_radius(a_spin)
@@ -449,7 +509,7 @@ def trace_scene(
         c2x = 0.0
 
     # Camera setup in 3D Cartesian coordinates
-    inc = math.radians(max(1.0, min(179.0, float(cfg.inclination_deg))))
+    inc = math.radians(cfg.inclination_deg)
     az = math.radians(float(cfg.azimuth_deg))
     cam_dist = float(cfg.distance_rs) * r_s
     cam_pos = np.array(
@@ -461,23 +521,9 @@ def trace_scene(
         dtype=np.float64,
     )
     cam_forward = -cam_pos / np.linalg.norm(cam_pos)
-    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    cam_right = np.cross(cam_forward, world_up)
-    if np.linalg.norm(cam_right) < 1e-6:
-        cam_right = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    else:
-        cam_right /= np.linalg.norm(cam_right)
+    # Tangent to the azimuthal circle, including the limit at either pole.
+    cam_right = np.array([-math.sin(az), math.cos(az), 0.0], dtype=np.float64)
     cam_up = np.cross(cam_right, cam_forward)
-
-    # Pixel grid (image plane)
-    aspect = float(width) / float(height)
-    tan_half = math.tan(math.radians(float(cfg.fov_deg)) * 0.5)
-    u_lin = (np.linspace(-1.0, 1.0, width, dtype=np.float64)) * aspect * tan_half
-    v_lin = (np.linspace(1.0, -1.0, height, dtype=np.float64)) * tan_half
-    uu, vv = np.meshgrid(u_lin, v_lin)
-    u_flat = uu.ravel()
-    v_flat = vv.ravel()
-    n_pix = width * height
 
     # Initial ray positions and unit velocities
     vx = cam_forward[0] + u_flat * cam_right[0] + v_flat * cam_up[0]
@@ -522,7 +568,6 @@ def trace_scene(
 
     # Active index compaction for high CPU throughput
     idx = np.arange(n_pix, dtype=np.int32)
-    r_escape = max(cam_dist * 1.45, 42.0)
     r_escape2 = r_escape * r_escape
 
     def accel_single(
@@ -589,7 +634,9 @@ def trace_scene(
     r_eff = r_eff_all
     r_cap = r_cap_all
 
-    for _step in range(cfg.max_steps):
+    escaped_mask = np.zeros(n_pix, dtype=bool)
+    opaque_count = 0
+    for _step in range(budget):
         if idx.size == 0:
             break
 
@@ -784,18 +831,20 @@ def trace_scene(
             r_new2 = x_new * x_new + y_new * y_new + z_new * z_new
             hit_bh = r_new2 <= (r_cap * r_cap)
 
-        escaped = (r_new2 > r_escape2) | (trans[idx] < 0.015)
+        escaped = (r_new2 > r_escape2) & ~hit_bh
+        opaque = (trans[idx] < 0.015) & ~hit_bh & ~escaped
+        opaque_count += int(np.count_nonzero(opaque))
 
         if np.any(hit_bh):
             captured[idx[hit_bh]] = True
 
-        done = hit_bh | escaped
-        if np.any(escaped & ~hit_bh):
-            esc_mask = escaped & ~hit_bh
-            esc_pix = idx[esc_mask]
-            final_vx[esc_pix] = ux_new[esc_mask]
-            final_vy[esc_pix] = uy_new[esc_mask]
-            final_vz[esc_pix] = uz_new[esc_mask]
+        done = hit_bh | escaped | opaque
+        if np.any(escaped):
+            esc_pix = idx[escaped]
+            escaped_mask[esc_pix] = True
+            final_vx[esc_pix] = ux_new[escaped]
+            final_vy[esc_pix] = uy_new[escaped]
+            final_vz[esc_pix] = uz_new[escaped]
 
         keep = ~done
         if not np.all(keep):
@@ -812,14 +861,9 @@ def trace_scene(
             x, y, z = x_new, y_new, z_new
             ux, uy, uz = ux_new, uy_new, uz_new
 
-    # Any rays still active at max_steps: record asymptotic velocity
-    if idx.size > 0:
-        final_vx[idx] = ux
-        final_vy[idx] = uy
-        final_vz[idx] = uz
-
-    # Sample background celestial sphere for non-captured rays
-    bg_mask = ~captured
+    # A budget-limited direction is not an asymptotic sky coordinate.
+    # Keep any disk emission accumulated so far, with no invented background.
+    bg_mask = escaped_mask
     if np.any(bg_mask):
         bg_rgb = _sample_celestial_background(
             final_vx[bg_mask], final_vy[bg_mask], final_vz[bg_mask], cfg, cam_forward
@@ -831,7 +875,7 @@ def trace_scene(
 
     # Razor-sharp relativistic photon ring shimmer for rays skimming r_ph
     if cfg.disk_enabled and not is_binary:
-        near_ph = (~captured) & (min_r_seen < r_ph * 1.16) & (crossings >= 1)
+        near_ph = escaped_mask & (min_r_seen < r_ph * 1.16) & (crossings >= 1)
         if np.any(near_ph):
             # Narrow exponential ring right at the critical curve
             closeness = np.exp(-(((min_r_seen[near_ph] - r_ph) / (0.065 * r_ph)) ** 2))
@@ -841,22 +885,69 @@ def trace_scene(
             acc_g[near_ph] += ring_amp * ring_col[:, 1]
             acc_b[near_ph] += ring_amp * ring_col[:, 2]
 
-    # Reshape HDR buffer
-    hdr = np.stack([acc_r, acc_g, acc_b], axis=-1).reshape(height, width, 3)
+    return _RayBatch(
+        hdr=np.stack([acc_r, acc_g, acc_b], axis=-1),
+        captured=int(np.count_nonzero(captured)),
+        escaped=int(np.count_nonzero(escaped_mask)),
+        opaque=opaque_count,
+        unresolved=int(idx.size),
+        photon_ring=int(np.count_nonzero(escaped_mask & (crossings >= 2))),
+    )
+
+
+def trace_scene(
+    cfg: SpacetimeConfig,
+    width: int = 640,
+    height: int = 360,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Vectorized pure-NumPy RK4 general-relativistic ray-tracer.
+
+    Returns:
+        rgb_u8: uint8 image array of shape (height, width, 3).
+        stats: image diagnostics and mutually exclusive termination counts.
+    """
+    if width < 2 or height < 2:
+        raise ValueError("render width and height must each be at least 2 pixels")
+    cam_dist = float(cfg.distance_rs) * SCHWARZSCHILD_RADIUS
+    r_escape = max(cam_dist * 1.45, 42.0)
+    # A fixed step budget can expire before the far side of a distant view.
+    # Reserve 128 extra steps for the adaptive region near the photon sphere.
+    budget = cfg.max_steps or min(512, math.ceil((cam_dist + r_escape) / 0.65) + 128)
+    # Pixel grid (image plane)
+    aspect = float(width) / float(height)
+    tan_half = math.tan(math.radians(float(cfg.fov_deg)) * 0.5)
+    # The field of view spans the edges. Launch one ray per pixel center.
+    u_lin = ((2 * np.arange(width) + 1) / width - 1) * aspect * tan_half
+    v_lin = (1 - (2 * np.arange(height) + 1) / height) * tan_half
+    n_pix = width * height
+    hdr = np.empty((n_pix, 3), dtype=np.float64)
+    captured_count = escaped_count = opaque_count = unresolved_count = photon_ring_hits = 0
+    # Avoid repeatedly starting the integrator for a small preview.
+    size = n_pix if n_pix <= _SINGLE_BATCH_LIMIT else _RAYS_PER_BATCH
+    for start in range(0, n_pix, size):
+        stop = min(start + size, n_pix)
+        rows, cols = np.divmod(np.arange(start, stop), width)
+        batch = _trace_batch(cfg, u_lin[cols], v_lin[rows], r_escape, budget)
+        hdr[start:stop] = batch.hdr
+        captured_count += batch.captured
+        escaped_count += batch.escaped
+        opaque_count += batch.opaque
+        unresolved_count += batch.unresolved
+        photon_ring_hits += batch.photon_ring
+
+    # Keep the statistics, bloom and radio beam global across batch boundaries.
+    hdr = hdr.reshape(height, width, 3)
 
     # Diagnostics before post-processing
     left_lum = float(np.mean(hdr[:, : width // 2, :]))
-    right_lum = float(np.mean(hdr[:, width // 2 :, :]))
+    right_lum = float(np.mean(hdr[:, (width + 1) // 2 :, :]))
     doppler_asym = (left_lum + 1e-9) / (right_lum + 1e-9)
-    shadow_frac = float(np.mean(captured))
-    photon_ring_hits = int(np.sum((~captured) & (crossings >= 2)))
 
     if cfg.radio_mode:
         # EHT 230 GHz VLBI interferometric beam convolution + false-color
         lum = 0.299 * hdr[:, :, 0] + 0.587 * hdr[:, :, 1] + 0.114 * hdr[:, :, 2]
-        lum_3 = np.repeat(lum[:, :, None], 3, axis=2)
         sigma = max(2.0, width / 95.0)
-        blurred = _gaussian_blur_rgb(lum_3, sigma)[:, :, 0]
+        blurred = _gaussian_blur_rgb(lum[:, :, None], sigma)[:, :, 0]
         # Dynamic range compression for VLBI brightness temperature
         p99 = float(np.percentile(blurred, 99.6)) + 1e-6
         norm_tb = np.clip(blurred / (p99 * 1.05), 0.0, 1.0)
@@ -867,17 +958,25 @@ def trace_scene(
             bright = np.maximum(hdr - 0.55, 0.0)
             bloom_tight = _gaussian_blur_rgb(bright, max(1.2, width / 220.0))
             bloom_wide = _gaussian_blur_rgb(bright, max(3.0, width / 65.0))
-            hdr = hdr + cfg.bloom_strength * (0.65 * bloom_tight + 0.45 * bloom_wide)
+            bloom_tight *= 0.65
+            bloom_tight += 0.45 * bloom_wide
+            hdr += cfg.bloom_strength * bloom_tight
+            del bright, bloom_tight, bloom_wide
         srgb = _aces_tonemap(hdr)
 
     rgb_u8 = np.clip(np.round(srgb * 255.0), 0, 255).astype(np.uint8)
     stats = {
-        "shadow_fraction": shadow_frac,
+        "step_budget": budget,
+        "escaped_pixels": escaped_count,
+        "captured_pixels": captured_count,
+        "opaque_pixels": opaque_count,
+        "unresolved_pixels": unresolved_count,
+        "shadow_fraction": captured_count / n_pix,
         "doppler_asymmetry": doppler_asym,
         "left_mean_lum": left_lum,
         "right_mean_lum": right_lum,
         "photon_ring_pixels": float(photon_ring_hits),
-        "r_isco": r_isco,
-        "r_shadow": SCHWARZSCHILD_SHADOW_RADIUS * (1.0 - 0.038 * a_spin * a_spin),
+        "r_isco": kerr_isco_radius(cfg.spin),
+        "r_shadow": SCHWARZSCHILD_SHADOW_RADIUS * (1.0 - 0.038 * cfg.spin * cfg.spin),
     }
     return rgb_u8, stats
